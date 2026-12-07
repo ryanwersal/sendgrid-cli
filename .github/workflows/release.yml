@@ -171,7 +171,7 @@ jobs:
           jj git clone --colocate git@github.com:ryanwersal/homebrew-tools.git "$RUNNER_TEMP/tap-repo"
           cd "$RUNNER_TEMP/tap-repo"
           jj workspace list
-          jj workspace add "$RUNNER_TEMP/tap-publish"
+          jj workspace add --colocate "$RUNNER_TEMP/tap-publish"
           cd "$RUNNER_TEMP/tap-publish"
           python3 - Casks/sendgrid-cli.rb "$version" <<'PY'
           from pathlib import Path
@@ -190,7 +190,7 @@ jobs:
             jj commit Casks/sendgrid-cli.rb -m "Update sendgrid-cli to $TAG"
             jj bookmark set main -r @-
           fi
-          brew tap ryanwersal/tools "$RUNNER_TEMP/tap-repo"
+          brew tap ryanwersal/tools "$RUNNER_TEMP/tap-publish"
           brew trust --cask ryanwersal/tools/sendgrid-cli
           brew style "$(brew --repo ryanwersal/tools)/Casks/sendgrid-cli.rb"
           brew audit --cask --strict ryanwersal/tools/sendgrid-cli
