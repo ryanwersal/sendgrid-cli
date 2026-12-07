@@ -1,0 +1,203 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to install, audit, and publish to the tap"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sendgrid-cli-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'push'
+    name: Verify release candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
+        with:
+          cache: true
+      - name: Validate version, ancestry, and tap configuration
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py validate --tag "$TAG"
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)"
+          [[ "$status" == "ahead" || "$status" == "identical" ]] || { echo "Release commit must be on main" >&2; exit 1; }
+          [[ -n "$TAP_KEY" ]] || { echo "Configure HOMEBREW_TAP_SSH_KEY in the release environment" >&2; exit 1; }
+      - run: mise run check
+      - run: mise run release-test
+      - run: mise run audit
+
+  build:
+    name: Build macOS archives
+    needs: verify
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
+        with:
+          cache: true
+          install_args: go
+      - name: Package and smoke test sg
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash scripts/package-release.sh "$TAG"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/checksums.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets
+          path: |
+            dist/*.tar.gz
+            dist/checksums.txt
+            dist/sendgrid-cli.rb
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets
+          path: dist
+      - name: Publish verified archives
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c checksums.txt)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+            [[ "$draft" == "true" ]] || { echo "Refusing to overwrite a published release; rerun only failed jobs" >&2; exit 1; }
+            gh release upload "$TAG" dist/*.tar.gz dist/checksums.txt --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/checksums.txt --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "sg $TAG" --generate-notes --draft
+          fi
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  update-tap:
+    if: always() && (needs.publish.result == 'success' || github.event_name == 'workflow_dispatch')
+    name: Install, audit, and update Homebrew tap
+    needs: publish
+    runs-on: macos-latest
+    timeout-minutes: 15
+    environment: release
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
+        with:
+          cache: true
+          install_args: jj
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: github.event_name == 'push'
+        with:
+          name: release-assets
+          path: dist
+      - name: Recover cask from published release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(python3 scripts/release.py validate-tag --tag "$TAG")"
+          draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          [[ "$draft" == "false" ]] || { echo "Recovery requires a published release" >&2; exit 1; }
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "sg_${version}_darwin_amd64.tar.gz" \
+            --pattern "sg_${version}_darwin_arm64.tar.gz" --pattern checksums.txt
+          python3 scripts/release.py cask --tag "$TAG"
+      - name: Configure tap-only SSH identity
+        env:
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$TAP_KEY" > "$RUNNER_TEMP/tap_key"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/tap_known_hosts"
+      - name: Verify installation and publish cask
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          JJ_USER: "github-actions[bot]"
+          JJ_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
+        run: |
+          set -euo pipefail
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/tap_known_hosts"
+          version="${TAG#v}"
+          artifact="$PWD/dist/sendgrid-cli.rb"
+          jj git clone --colocate git@github.com:ryanwersal/homebrew-tools.git "$RUNNER_TEMP/tap-repo"
+          cd "$RUNNER_TEMP/tap-repo"
+          jj workspace list
+          jj workspace add "$RUNNER_TEMP/tap-publish"
+          cd "$RUNNER_TEMP/tap-publish"
+          python3 - Casks/sendgrid-cli.rb "$version" <<'PY'
+          from pathlib import Path
+          import re, sys
+          cask = Path(sys.argv[1])
+          if cask.exists():
+              match = re.search(r'version "([0-9.]+)"', cask.read_text())
+              if not match:
+                  raise SystemExit("Cannot determine existing cask version")
+              if tuple(map(int, match[1].split('.'))) > tuple(map(int, sys.argv[2].split('.'))):
+                  raise SystemExit("Refusing to downgrade the tap")
+          PY
+          cp "$artifact" Casks/sendgrid-cli.rb
+          ruby -c Casks/sendgrid-cli.rb
+          if [[ -n "$(jj diff --summary)" ]]; then
+            jj commit Casks/sendgrid-cli.rb -m "Update sendgrid-cli to $TAG"
+            jj bookmark set main -r @-
+          fi
+          brew tap ryanwersal/tools "$RUNNER_TEMP/tap-repo"
+          brew trust --cask ryanwersal/tools/sendgrid-cli
+          brew style "$(brew --repo ryanwersal/tools)/Casks/sendgrid-cli.rb"
+          brew audit --cask --strict ryanwersal/tools/sendgrid-cli
+          brew install --cask ryanwersal/tools/sendgrid-cli
+          [[ "$(sg --version)" == "sg version $version" ]]
+          sg agent schema > "$RUNNER_TEMP/sg-schema.json"
+          jj git push --remote origin --bookmark main
+      - name: Remove SSH identity
+        if: always()
+        run: rm -f "$RUNNER_TEMP/tap_key" "$RUNNER_TEMP/tap_known_hosts"

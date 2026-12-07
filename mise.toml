@@ -1,0 +1,21 @@
+[tools]
+go = "1.27.4"
+jj = "0.47.1"
+[tasks.check]
+run = ["go run ./scripts/checkfmt.go", "go vet ./...", "go test -race ./..."]
+[tasks.build]
+run = "go build -trimpath -o bin/sg ./cmd/sg"
+
+[tasks.coverage]
+run = ["go test -race -coverprofile=coverage.out ./...", "go tool cover -func=coverage.out"]
+
+[tasks.audit]
+run = "go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
+
+[tasks.release-test]
+run = "python3 -m unittest discover -s scripts -p test_release.py"
+
+[tasks.release]
+description = "Tag and publish the committed VERSION from synchronized main"
+depends = ["check", "audit", "release-test"]
+run = "bash scripts/tag-release.sh"
